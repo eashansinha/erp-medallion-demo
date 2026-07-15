@@ -6,7 +6,7 @@ customers (NetSuite).
 
 from pathlib import Path
 
-from pyspark.sql import Column, DataFrame, SparkSession
+from pyspark.sql import Column, DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
 META_COLS = ["_source_system", "_source_file", "_ingested_at"]
@@ -47,10 +47,20 @@ def _nullify_blank(col: Column) -> Column:
     return F.when(F.trim(col) == "", F.lit(None)).otherwise(F.trim(col))
 
 
+def _dedup_latest(df: DataFrame, keys: list[str]) -> DataFrame:
+    """Keep the most recently ingested row per key (deterministic dedup)."""
+    window = Window.partitionBy(*keys).orderBy(F.col("_ingested_at").desc())
+    return (
+        df.withColumn("_rn", F.row_number().over(window))
+        .filter(F.col("_rn") == 1)
+        .drop("_rn")
+    )
+
+
 def build_orders(vbak: DataFrame, vbap: DataFrame, mara: DataFrame) -> DataFrame:
     headers = (
-        vbak.drop(*META_COLS)
-        .dropDuplicates(["VBELN"])
+        _dedup_latest(vbak, ["VBELN"])
+        .drop(*META_COLS)
         .filter(F.col("VBELN").isNotNull())
         .select(
             F.col("VBELN").alias("order_id"),
@@ -62,8 +72,8 @@ def build_orders(vbak: DataFrame, vbap: DataFrame, mara: DataFrame) -> DataFrame
         )
     )
     items = (
-        vbap.drop(*META_COLS)
-        .dropDuplicates(["VBELN", "POSNR"])
+        _dedup_latest(vbap, ["VBELN", "POSNR"])
+        .drop(*META_COLS)
         .filter(F.col("VBELN").isNotNull() & F.col("POSNR").isNotNull())
         .select(
             F.col("VBELN").alias("order_id"),
@@ -74,8 +84,8 @@ def build_orders(vbak: DataFrame, vbap: DataFrame, mara: DataFrame) -> DataFrame
         )
     )
     materials = (
-        mara.drop(*META_COLS)
-        .dropDuplicates(["MATNR"])
+        _dedup_latest(mara, ["MATNR"])
+        .drop(*META_COLS)
         .select(
             F.col("MATNR").alias("material_id"),
             F.col("MAKTX").alias("material_description"),
@@ -90,8 +100,8 @@ def build_orders(vbak: DataFrame, vbap: DataFrame, mara: DataFrame) -> DataFrame
 
 def build_invoices(ap_invoices: DataFrame) -> DataFrame:
     return (
-        ap_invoices.drop(*META_COLS)
-        .dropDuplicates(["INVOICE_ID"])
+        _dedup_latest(ap_invoices, ["INVOICE_ID"])
+        .drop(*META_COLS)
         .filter(F.col("INVOICE_ID").isNotNull())
         .select(
             F.col("INVOICE_ID").cast("long").alias("invoice_id"),
@@ -109,8 +119,8 @@ def build_invoices(ap_invoices: DataFrame) -> DataFrame:
 
 def build_customers(customers: DataFrame) -> DataFrame:
     return (
-        customers.drop(*META_COLS)
-        .dropDuplicates(["internalId"])
+        _dedup_latest(customers, ["internalId"])
+        .drop(*META_COLS)
         .filter(F.col("internalId").isNotNull())
         .select(
             F.col("internalId").cast("long").alias("customer_internal_id"),

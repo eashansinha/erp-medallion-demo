@@ -1,4 +1,6 @@
 import datetime
+import functools
+import operator
 from decimal import Decimal
 from pathlib import Path
 
@@ -151,6 +153,19 @@ def test_silver_customers_schema_and_rows(spark, warehouse):
     assert customers.filter(F.col("last_modified_at").isNull()).count() == 0
 
 
+def test_conform_currency_maps_aliases(spark):
+    from src.pipelines.silver import conform_currency
+
+    df = spark.createDataFrame(
+        [("US$",), ("USD$",), ("$",), ("CA$",), ("CAN",), ("EUR€",), ("€",),
+         (" usd ",), ("",), ("GBP",)],
+        ["code"],
+    ).select(conform_currency(F.col("code")).alias("conformed"))
+    assert [r[0] for r in df.collect()] == [
+        "USD", "USD", "USD", "CAD", "CAD", "EUR", "EUR", "USD", None, "GBP"
+    ]
+
+
 # ------------------------------------------------------------------ gold
 
 
@@ -182,7 +197,13 @@ def test_gold_ap_aging_by_vendor(warehouse):
     invoices = warehouse["silver"]["invoices"]
     buckets = ["current", "1-30", "31-60", "61-90", "90+", "unknown"]
     assert set(aging.columns) == {"vendor_id", "vendor_name", "as_of_date", *buckets}
-    assert aging.count() == invoices.select("vendor_id").distinct().count()
+    assert (
+        aging.count()
+        == invoices.filter(F.col("status") != "CANCELLED")
+        .select("vendor_id")
+        .distinct()
+        .count()
+    )
     # cancelled invoices excluded: bucket totals equal open invoice total
     open_total = (
         invoices.filter(F.col("status") != "CANCELLED")
@@ -190,7 +211,9 @@ def test_gold_ap_aging_by_vendor(warehouse):
         .collect()[0][0]
     )
     bucket_total = aging.select(
-        sum(F.coalesce(F.col(b), F.lit(0)) for b in buckets).alias("t")
+        functools.reduce(
+            operator.add, [F.coalesce(F.col(b), F.lit(0)) for b in buckets]
+        ).alias("t")
     ).agg(F.sum("t")).collect()[0][0]
     assert bucket_total == open_total
 
